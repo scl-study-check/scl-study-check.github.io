@@ -3676,6 +3676,749 @@ function onboardingBoot() {
   updateGate();
 }
 onboardingBoot();
+
+// ===== 🌐 跨裝置好友同步（草稿）=====
+// 未填 SCL_CLOUD 之前，下面全部唔會行，網站行為同之前完全一樣。
+// 用 Firebase Realtime Database + 匿名登入。apiKey 同 databaseURL 係公開設定，唔係管理員密碼；
+// 資料保護靠 database.rules.json 嘅規則。密碼本身唔會上傳，只會上傳用 PBKDF2 計出嚟嘅證明。
+const SCL_CLOUD = {
+  apiKey: "AIzaSyAP1QTGqI14_c8FBZPF7s2Cqw6nz9oMT90",
+  databaseURL: "https://scl-study-check-default-rtdb.firebaseio.com",
+  // 只供本機測試用；正式版本留空，會用 Google 官方網址
+  authBase: "",
+  tokenBase: ""
+};
+const CLOUD_AUTH_KEY = "dse2027_cloud_auth";
+const CLOUD_META_PREFIX = "dse2027_cloudmeta_";
+const CLOUD_PBKDF2_ITER = 150000;
+let cloudReady = false;
+let cloudStatus = { state: "off", text: "" }; // off | working | ok | error | conflict
+let cloudUploadTimer = null;
+let cloudPollTimer = null;
+let cloudBusyLink = null;
+
+function cloudConfigured() { return !!(SCL_CLOUD && SCL_CLOUD.apiKey && SCL_CLOUD.databaseURL); }
+function cloudDbBase() { return String(SCL_CLOUD.databaseURL || "").replace(/\/+$/, ""); }
+function cloudAuthBase() { return SCL_CLOUD.authBase || "https://identitytoolkit.googleapis.com/v1"; }
+function cloudTokenBase() { return SCL_CLOUD.tokenBase || "https://securetoken.googleapis.com/v1"; }
+
+function cloudNameKey(name) {
+  const bytes = new TextEncoder().encode(normName(name));
+  let bin = "";
+  bytes.forEach(b => { bin += String.fromCharCode(b); });
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function cloudRandomId() {
+  const a = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  return Array.from(a).map(b => b.toString(16).padStart(2, "0")).join("");
+}
+function cloudHex(buf) { return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join(""); }
+async function cloudProof(password, salt) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(String(password)), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: enc.encode("dse-scl-cloud|" + salt), iterations: CLOUD_PBKDF2_ITER, hash: "SHA-256" }, key, 256);
+  return cloudHex(bits);
+}
+
+// ---- 匿名登入 ----
+function cloudLoadAuth() { const a = frRead(CLOUD_AUTH_KEY, null); return a && a.uid ? a : null; }
+function cloudSaveAuth(a) { try { localStorage.setItem(CLOUD_AUTH_KEY, JSON.stringify(a)); } catch (e) {} }
+async function cloudSignInAnon() {
+  const res = await fetch(cloudAuthBase() + "/accounts:signUp?key=" + encodeURIComponent(SCL_CLOUD.apiKey), {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ returnSecureToken: true })
+  });
+  if (!res.ok) throw new Error("anon sign-in failed " + res.status);
+  const d = await res.json();
+  const a = { uid: d.localId, idToken: d.idToken, refreshToken: d.refreshToken, expiresAt: Date.now() + (Number(d.expiresIn) || 3600) * 1000 };
+  cloudSaveAuth(a);
+  return a;
+}
+async function cloudRefresh(a) {
+  const res = await fetch(cloudTokenBase() + "/token?key=" + encodeURIComponent(SCL_CLOUD.apiKey), {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: "grant_type=refresh_token&refresh_token=" + encodeURIComponent(a.refreshToken)
+  });
+  if (!res.ok) throw new Error("refresh failed " + res.status);
+  const d = await res.json();
+  const n = { uid: d.user_id || a.uid, idToken: d.id_token, refreshToken: d.refresh_token || a.refreshToken, expiresAt: Date.now() + (Number(d.expires_in) || 3600) * 1000 };
+  cloudSaveAuth(n);
+  return n;
+}
+async function cloudAuth() {
+  let a = cloudLoadAuth();
+  if (!a) return cloudSignInAnon();
+  if (Date.now() > a.expiresAt - 60000) {
+    try { a = await cloudRefresh(a); }
+    catch (e) { a = await cloudSignInAnon(); }
+  }
+  return a;
+}
+
+// ---- 資料庫讀寫 ----
+async function cloudReq(method, path, body) {
+  const a = await cloudAuth();
+  const url = cloudDbBase() + "/" + path + ".json?auth=" + encodeURIComponent(a.idToken);
+  const opt = { method };
+  if (body !== undefined) { opt.headers = { "Content-Type": "application/json" }; opt.body = JSON.stringify(body); }
+  const res = await fetch(url, opt);
+  if (res.status === 401 || res.status === 403) { const e = new Error("denied"); e.denied = true; throw e; }
+  if (!res.ok) throw new Error("db " + res.status);
+  if (method === "GET") return res.json();
+  return true;
+}
+const cloudGet = path => cloudReq("GET", path);
+const cloudPut = (path, body) => cloudReq("PUT", path, body);
+const cloudDel = path => cloudReq("DELETE", path);
+
+// ---- 每個本機帳戶對應嘅網上資料 ----
+function cloudMetaKey(localId) { return CLOUD_META_PREFIX + localId; }
+function cloudMeta(localId) { const m = frRead(cloudMetaKey(localId), null); return m && typeof m === "object" ? m : {}; }
+function cloudSaveMeta(localId, m) { try { localStorage.setItem(cloudMetaKey(localId), JSON.stringify(m)); } catch (e) {} }
+function cloudLinkedPid(me) { if (!me) return null; const m = cloudMeta(me.id); return m.pid || null; }
+
+function cloudProfilePayload(me) {
+  checkpointTimerSafe();
+  return {
+    name: String(me.name || "").slice(0, 20),
+    grade: me.grade >= 1 && me.grade <= 6 ? me.grade : null,
+    subjects: Array.isArray(me.subjects) ? me.subjects.filter(s => typeof s === "string").slice(0, 20) : [],
+    progress: frRead(userProgressKey(me.id), {}) || {},
+    studytime: frRead(userTimeKey(me.id), {}) || {},
+    updatedAt: Date.now()
+  };
+}
+function checkpointTimerSafe() { try { if (typeof checkpointTimer === "function") checkpointTimer(); } catch (e) {} }
+function cloudLocalIsEmpty(localId) {
+  const p = frRead(userProgressKey(localId), {}) || {};
+  const t = frRead(userTimeKey(localId), {}) || {};
+  const has = o => o && typeof o === "object" && Object.keys(o).length > 0;
+  return !has(p) && !has(t);
+}
+function cloudSetStatus(state, text) {
+  cloudStatus = { state, text: text || "" };
+  const el = document.getElementById("cloudStatus");
+  if (el) { el.textContent = cloudStatus.text; el.className = "fr-msg " + (state === "ok" ? "ok" : state === "error" || state === "conflict" ? "err" : ""); }
+}
+
+// 將網上嘅好友名單合併入本機帳戶（換機登入之後好友會返嚟）
+async function cloudPullFriendLinks(me, pid) {
+  let links = null;
+  try { links = await cloudGet("friendlinks/" + pid); } catch (e) { return; }
+  if (!links || typeof links !== "object") return;
+  const db = loadAccounts();
+  const u = db.users[me.id];
+  if (!u) return;
+  u.onlineFriends = Array.isArray(u.onlineFriends) ? u.onlineFriends : [];
+  Object.keys(links).forEach(fp => {
+    if (!/^[0-9a-f]{32}$/.test(fp)) return;
+    if (!u.onlineFriends.some(f => f && f.pid === fp)) u.onlineFriends.push({ pid: fp, name: "", profile: null, fetchedAt: null });
+  });
+  saveAccounts(db);
+  // 換咗新嘅匿名身份，要重新登記「我可以睇呢啲好友」
+  const a = cloudLoadAuth();
+  if (a) for (const f of u.onlineFriends) { try { await cloudPut("readers/" + f.pid + "/" + a.uid, true); } catch (e) {} }
+}
+
+// 登入／註冊之後：連結或者開網上帳戶
+async function cloudLinkAccount(me, password) {
+  if (!cloudConfigured() || !me) return;
+  if (cloudBusyLink) return cloudBusyLink;
+  cloudBusyLink = (async () => {
+    cloudSetStatus("working", "正在連接網上同步…");
+    try {
+      const a = await cloudAuth();
+      const nk = cloudNameKey(me.name);
+      const meta = cloudMeta(me.id);
+      const rec = await cloudGet("names/" + nk);
+      if (!rec) {
+        // 未有人用呢個名：開一個網上帳戶
+        const pid = cloudRandomId();
+        const salt = cloudRandomId();
+        await cloudPut("created/" + pid, a.uid);
+        await cloudPut("owners/" + pid + "/" + a.uid, true);
+        if (password) await cloudPut("secrets/" + pid, { salt, proof: await cloudProof(password, salt) });
+        await cloudPut("names/" + nk, password ? { pid, salt } : { pid });
+        cloudSaveMeta(me.id, Object.assign(meta, { pid, nameKey: nk, hasProof: !!password, lastSyncAt: 0 }));
+        await cloudUploadNow(true);
+        await cloudPullFriendLinks(me, pid);
+      } else {
+        const pid = rec.pid;
+        if (meta.pid === pid) {
+          // 呢部機之前已經連結過
+          const owner = await cloudGet("owners/" + pid + "/" + a.uid).catch(() => null);
+          if (owner !== true) {
+            if (!password || !rec.salt) { cloudSetStatus("conflict", "要再登入一次先可以繼續網上同步。"); return; }
+            await cloudPut("login/" + pid + "/" + a.uid, await cloudProof(password, rec.salt));
+            await cloudPut("owners/" + pid + "/" + a.uid, true);
+          }
+          if (password && !rec.salt) await cloudAddProofIfMissing(pid, nk, password);
+        } else {
+          // 網上已經有呢個名：要用密碼證明係本人，先可以接手（例如換咗另一部 iPad）
+          if (!password) { cloudSetStatus("conflict", "網上已經有叫「" + me.name + "」嘅帳戶。請登出再登入一次，先可以連接網上同步。"); return; }
+          if (!rec.salt) { cloudSetStatus("conflict", "網上叫「" + me.name + "」嘅帳戶未設定密碼證明，未能連接。"); return; }
+          try {
+            await cloudPut("login/" + pid + "/" + a.uid, await cloudProof(password, rec.salt));
+          } catch (e) {
+            if (e.denied) { cloudSetStatus("conflict", "網上已經有另一個人用「" + me.name + "」呢個名，而且密碼唔同。網上同步未連接；請改用另一個名重新註冊。"); return; }
+            throw e;
+          }
+          await cloudPut("owners/" + pid + "/" + a.uid, true);
+          const m2 = Object.assign(meta, { pid, nameKey: nk, hasProof: true });
+          cloudSaveMeta(me.id, m2);
+          const profExisting = await cloudGet("profiles/" + pid).catch(() => null);
+          if (cloudLocalIsEmpty(me.id) || cloudJustRegistered(me)) {
+            // 新機冇進度，或者啱啱喺新機重新註冊：以網上嗰份為準，唔好用新機嘅空白進度覆蓋
+            const prof = profExisting;
+            if (prof && typeof prof === "object") {
+              if (prof.progress && typeof prof.progress === "object") localStorage.setItem(userProgressKey(me.id), JSON.stringify(prof.progress));
+              if (prof.studytime && typeof prof.studytime === "object") localStorage.setItem(userTimeKey(me.id), JSON.stringify(prof.studytime));
+              const db = loadAccounts(); const u = db.users[me.id];
+              if (u && prof.grade >= 1 && Array.isArray(prof.subjects) && prof.subjects.length) { u.grade = prof.grade; u.subjects = prof.subjects; saveAccounts(db); }
+              if (u && prof.name && u.name !== prof.name) { u.name = String(prof.name).slice(0, 20); saveAccounts(db); }
+              m2.lastSyncAt = Number(prof.updatedAt) || Date.now();
+              cloudSaveMeta(me.id, m2);
+            }
+          } else {
+            // 呢部機已經有進度：唔會自動覆蓋，由使用者揀
+            const prof = profExisting;
+            if (prof && typeof prof === "object") { m2.pendingRemote = prof; cloudSaveMeta(me.id, m2); }
+          }
+          await cloudPullFriendLinks(me, pid);
+          const m3 = cloudMeta(me.id);
+          if (!m3.pendingRemote) await cloudUploadNow(true);
+        }
+      }
+      if (password) {
+        const m = cloudMeta(me.id);
+        if (m.pid && !m.hasProof) await cloudAddProofIfMissing(m.pid, nk, password);
+      }
+      const m = cloudMeta(me.id);
+      if (m.pendingRemote) cloudSetStatus("conflict", "網上有另一部機嘅進度，呢部機亦有進度。請喺好友頁揀用邊一份。");
+      else if (cloudStatus.state !== "error" && cloudStatus.state !== "conflict") cloudSetStatus("ok", "網上同步已連接 ✓");
+      cloudStartPolling();
+      cloudRefreshIfFriendsVisible();
+      if (typeof updateGate === "function") { try { updateGate(); } catch (e) {} }
+      if (currentAccount()) refreshMainView();
+    } catch (e) {
+      console.warn("cloud link failed", e);
+      cloudSetStatus("error", "未能連接網上同步，資料仍然儲存喺呢部機。遲啲會再試。");
+    } finally { cloudBusyLink = null; }
+  })();
+  return cloudBusyLink;
+}
+async function cloudAddProofIfMissing(pid, nk, password) {
+  const rec = await cloudGet("names/" + nk);
+  if (rec && rec.salt) { const m = cloudMeta(currentAccount().id); m.hasProof = true; cloudSaveMeta(currentAccount().id, m); return; }
+  const salt = cloudRandomId();
+  try { await cloudPut("secrets/" + pid, { salt, proof: await cloudProof(password, salt) }); } catch (e) { if (!e.denied) throw e; }
+  try { await cloudPut("names/" + nk + "/salt", salt); } catch (e) { if (!e.denied) throw e; }
+  const me = currentAccount(); if (me) { const m = cloudMeta(me.id); m.hasProof = true; cloudSaveMeta(me.id, m); }
+}
+
+async function cloudUploadNow(force) {
+  if (!cloudConfigured()) return;
+  const me = currentAccount();
+  if (!me) return;
+  const meta = cloudMeta(me.id);
+  if (!meta.pid || meta.pendingRemote) return;
+  try {
+    if (!force) {
+      const remoteAt = await cloudGet("profiles/" + meta.pid + "/updatedAt").catch(e => { if (e.denied) return "denied"; throw e; });
+      if (remoteAt === "denied") return;
+      if (typeof remoteAt === "number" && remoteAt > (meta.lastSyncAt || 0)) {
+        const prof = await cloudGet("profiles/" + meta.pid);
+        meta.pendingRemote = prof;
+        cloudSaveMeta(me.id, meta);
+        cloudSetStatus("conflict", "另一部機更新咗你嘅網上進度。請喺好友頁揀用邊一份，避免覆蓋。");
+        cloudRefreshIfFriendsVisible();
+        return;
+      }
+    }
+    const payload = cloudProfilePayload(me);
+    await cloudPut("profiles/" + meta.pid, payload);
+    meta.lastSyncAt = payload.updatedAt;
+    cloudSaveMeta(me.id, meta);
+    cloudSetStatus("ok", "已同步到網上 ✓ " + new Date().toLocaleTimeString("zh-HK", { hour: "2-digit", minute: "2-digit" }));
+  } catch (e) {
+    cloudSetStatus("error", "未能同步到網上，資料仍然儲存喺呢部機。");
+  }
+}
+function cloudScheduleUpload() {
+  if (!cloudConfigured()) return;
+  clearTimeout(cloudUploadTimer);
+  cloudUploadTimer = setTimeout(() => cloudUploadNow(false), 8000);
+}
+function cloudFlushUpload() {
+  if (!cloudConfigured()) return;
+  clearTimeout(cloudUploadTimer);
+  cloudUploadNow(false);
+}
+
+function cloudUseRemote() {
+  const me = currentAccount(); if (!me) return;
+  const meta = cloudMeta(me.id);
+  const prof = meta.pendingRemote;
+  if (!prof) return;
+  if (!confirm("用網上嗰份進度取代呢部機嘅進度？建議先喺總覽頁匯出備份。")) return;
+  try {
+    if (prof.progress && typeof prof.progress === "object") localStorage.setItem(userProgressKey(me.id), JSON.stringify(prof.progress));
+    if (prof.studytime && typeof prof.studytime === "object") localStorage.setItem(userTimeKey(me.id), JSON.stringify(prof.studytime));
+  } catch (e) { alert("儲存失敗"); return; }
+  meta.lastSyncAt = Number(prof.updatedAt) || Date.now();
+  delete meta.pendingRemote;
+  cloudSaveMeta(me.id, meta);
+  cloudSetStatus("ok", "已用網上嗰份進度 ✓");
+  refreshMainView();
+}
+async function cloudKeepLocal() {
+  const me = currentAccount(); if (!me) return;
+  const meta = cloudMeta(me.id);
+  if (!meta.pendingRemote) return;
+  if (!confirm("用呢部機嘅進度取代網上嗰份？")) return;
+  delete meta.pendingRemote;
+  cloudSaveMeta(me.id, meta);
+  await cloudUploadNow(true);
+  refreshMainView();
+}
+
+// ---- 好友 ----
+async function cloudRefreshFriends() {
+  if (!cloudConfigured()) return;
+  const me = currentAccount(); if (!me) return;
+  const list = Array.isArray(me.onlineFriends) ? me.onlineFriends : [];
+  if (!list.length) return;
+  const updates = {};
+  for (const f of list) {
+    try {
+      const p = await cloudGet("profiles/" + f.pid);
+      updates[f.pid] = p && typeof p === "object" ? p : null;
+    } catch (e) { /* 讀唔到就保留上次資料 */ }
+  }
+  const db = loadAccounts();
+  const u = db.users[me.id];
+  if (!u || !Array.isArray(u.onlineFriends)) return;
+  let changed = false;
+  u.onlineFriends.forEach(f => {
+    if (!(f.pid in updates)) return;
+    const p = updates[f.pid];
+    const before = JSON.stringify([f.name, f.profile]);
+    if (p) { f.profile = { name: p.name, grade: p.grade, subjects: p.subjects, progress: p.progress || {}, studytime: p.studytime || {}, updatedAt: p.updatedAt }; f.name = String(p.name || f.name || "朋友"); }
+    f.fetchedAt = Date.now();
+    f.missing = !p;
+    if (JSON.stringify([f.name, f.profile]) !== before) changed = true;
+  });
+  if (changed) { saveAccounts(db); cloudRefreshIfFriendsVisible(true); }
+}
+function cloudRefreshIfFriendsVisible(onlyIfIdle) {
+  const active = document.querySelector("nav button.active");
+  if (!active || active.dataset.view !== "friends" || startScreenVisible()) return;
+  if (onlyIfIdle) {
+    const typing = document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.value;
+    if (typing) return;
+  }
+  renderFriends();
+}
+function cloudStartPolling() {
+  if (!cloudConfigured() || cloudPollTimer) return;
+  cloudPollTimer = setInterval(() => {
+    if (document.visibilityState === "hidden") return;
+    const active = document.querySelector("nav button.active");
+    if (active && active.dataset.view === "friends") cloudRefreshFriends();
+  }, 20000);
+}
+
+async function cloudAddFriendByName(name) {
+  const me = currentAccount();
+  const nk = cloudNameKey(name);
+  if (nk === cloudNameKey(me.name)) { frSetMsg("唔可以加自己做好友", false); return true; }
+  let rec;
+  try { rec = await cloudGet("names/" + nk); }
+  catch (e) { frSetMsg("未能連接網上，請檢查網絡再試。", false); return true; }
+  if (!rec || !rec.pid) return false;
+  const pid = rec.pid;
+  if (pid === cloudLinkedPid(me)) { frSetMsg("唔可以加自己做好友", false); return true; }
+  const db = loadAccounts();
+  const u = db.users[me.id];
+  u.onlineFriends = Array.isArray(u.onlineFriends) ? u.onlineFriends : [];
+  if (u.onlineFriends.some(f => f && f.pid === pid)) { frSetMsg("「" + name + "」已經喺好友列表", false); return true; }
+  const myPid = cloudLinkedPid(me);
+  try {
+    const a = await cloudAuth();
+    await cloudPut("readers/" + pid + "/" + a.uid, true);
+    if (myPid) await cloudPut("friendlinks/" + myPid + "/" + pid, true);
+  } catch (e) { frSetMsg("未能加入網上好友，請檢查網絡再試。", false); return true; }
+  let prof = null;
+  try { prof = await cloudGet("profiles/" + pid); } catch (e) {}
+  u.onlineFriends.push({ pid, name: prof && prof.name ? String(prof.name) : name, profile: prof ? { name: prof.name, grade: prof.grade, subjects: prof.subjects, progress: prof.progress || {}, studytime: prof.studytime || {}, updatedAt: prof.updatedAt } : null, fetchedAt: Date.now() });
+  try { saveAccounts(db); } catch (e) { frSetMsg("儲存失敗", false); return true; }
+  frMsg = { text: "已加入網上好友「" + (prof && prof.name ? prof.name : name) + "」", ok: true };
+  renderFriends();
+  return true;
+}
+async function cloudRemoveFriend(pid) {
+  const me = currentAccount(); if (!me) return;
+  if (!confirm("移除呢個好友？（唔會影響對方嘅進度）")) return;
+  const db = loadAccounts();
+  const u = db.users[me.id];
+  u.onlineFriends = (u.onlineFriends || []).filter(f => f && f.pid !== pid);
+  saveAccounts(db);
+  const myPid = cloudLinkedPid(me);
+  try { const a = await cloudAuth(); await cloudDel("readers/" + pid + "/" + a.uid); if (myPid) await cloudDel("friendlinks/" + myPid + "/" + pid); } catch (e) {}
+  frMsg = { text: "已移除好友", ok: true };
+  renderFriends();
+}
+function cloudFriendSubjects(p) {
+  if (p && p.grade >= 1 && Array.isArray(p.subjects) && p.subjects.length) return SUBJECTS.filter(s => p.subjects.includes(s.id));
+  return SUBJECTS;
+}
+function cloudTimeLabel(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  if (isNaN(d)) return "";
+  return (d.getMonth() + 1) + "月" + d.getDate() + "日 " + d.toLocaleTimeString("zh-HK", { hour: "2-digit", minute: "2-digit" });
+}
+
+function cloudStatusCard(me) {
+  const meta = cloudMeta(me.id);
+  let h = '<div class="fr-card" id="cloudCard"><h3>🌐 網上同步</h3>';
+  h += '<div id="cloudStatus" class="fr-msg ' + (cloudStatus.state === "ok" ? "ok" : cloudStatus.state === "error" || cloudStatus.state === "conflict" ? "err" : "") + '">' + escHtml(cloudStatus.text || (meta.pid ? "已連接網上同步" : "未連接網上同步")) + '</div>';
+  if (meta.pendingRemote) {
+    const p = meta.pendingRemote;
+    const rs = frOverallStats(p.progress || {}, p.studytime || {}, cloudFriendSubjects(p));
+    h += '<p style="margin:0.2rem 0 0.5rem;font-size:0.86rem;color:#4b5563;">網上嗰份：掌握 ' + rs.overall + '% · ⏱️ ' + formatTime(rs.time) + (p.updatedAt ? " · 更新於 " + cloudTimeLabel(p.updatedAt) : "") + '</p>';
+    h += '<div class="fr-row"><button type="button" class="fr-btn small" onclick="cloudUseRemote()">用網上嗰份</button><button type="button" class="fr-btn secondary small" onclick="cloudKeepLocal()">用呢部機呢份</button></div>';
+  } else {
+    h += '<div class="fr-row"><button type="button" class="fr-btn secondary small" onclick="cloudUploadNow(false);cloudRefreshFriends()">🔄 立即同步</button></div>';
+  }
+  h += '<p style="margin:0.5rem 0 0;font-size:0.8rem;color:#6b7280;">同步內容：顯示名稱、年級、科目、課題進度同溫習時間。密碼唔會上傳。好友大約每 20 秒自動更新一次。</p>';
+  return h + '</div>';
+}
+
+function cloudRenderFriendView() {
+  const main = document.getElementById("main");
+  const me = currentAccount();
+  const f = (me.onlineFriends || []).find(x => x && x.pid === frViewing.id);
+  if (!f) { frViewing = null; renderFriends(); return; }
+  const p = f.profile || {};
+  const progress = p.progress && typeof p.progress === "object" && !Array.isArray(p.progress) ? p.progress : {};
+  const timeData = p.studytime && typeof p.studytime === "object" ? p.studytime : {};
+  const viewSubs = cloudFriendSubjects(p);
+  const name = f.name || "朋友";
+  const st = frOverallStats(progress, timeData, viewSubs);
+  const when = cloudTimeLabel(p.updatedAt);
+  let html = '<div class="fr-row" style="margin:0.2rem 0 0.6rem;"><button type="button" class="fr-btn secondary small" onclick="frBackToList()">' + (frFromBoard ? "← 返回好友溫習" : "← 返回好友") + '</button></div>' +
+    '<h2 class="section-title" style="margin-top:0;">' + escHtml(name) + ' 嘅溫習 <span class="fr-tag">網上好友</span></h2>' +
+    '<div class="fr-ro">👀 只可以睇，唔可以改。' + escHtml(name) + ' 更新之後，呢度大約 20 秒內會顯示最新進度。' + (when ? "最後更新：" + when + "。" : "") + '</div>' +
+    '<div style="background:white;padding:1.25rem 1rem;border-radius:16px;box-shadow:var(--shadow);text-align:center;margin-bottom:1.25rem;">' +
+      '<div style="font-size:2.5rem;font-weight:700;color:var(--primary);">' + st.overall + '%</div>' +
+      '<div style="color:var(--muted);">整體課題掌握進度</div>' +
+      '<div class="progress-bar" style="margin-top:1rem;"><div class="progress-fill" style="width:' + st.overall + '%"></div></div>' +
+      '<div style="margin-top:0.5rem;font-size:0.9rem;">' + st.done + ' / ' + st.total + ' 課題</div>' +
+      '<div class="ov-counts"><span class="ov-ok">✅ ' + st.counts.ok + '</span><span class="ov-mid">🔓 ' + st.counts.mid + '</span><span class="ov-no">❌ ' + st.counts.no + '</span><span class="ov-none">未標記 ' + st.counts.none + '</span></div>' +
+      '<div style="margin-top:0.6rem;font-size:0.88rem;color:#6b7280;">⏱️ 總溫習時間：' + formatTime(st.time) + '</div>' +
+    '</div><h2 class="section-title">各科進度</h2><div class="grid">';
+  viewSubs.forEach(s => {
+    const ps = frSubjectStats(s, progress, timeData);
+    const icon = { ok: "✅", mid: "🔓", no: "❌", none: "⬜" };
+    const subT = timeData && timeData[s.id] && typeof timeData[s.id] === "object" ? timeData[s.id] : {};
+    const rows = ps.topics.map(t => {
+      const x = getTopicState(ps.subProg, s.id, t.id) || "none";
+      const tt = typeof subT[t.id] === "number" ? subT[t.id] : 0;
+      return '<div class="fr-topic"><span>' + escHtml(t.name) + '</span><span class="fr-st">' + icon[x] + (tt ? " · " + formatTime(tt) : "") + '</span></div>';
+    }).join("");
+    html += '<div class="card fr-subject"><h3>' + escHtml(s.name) + '</h3>' +
+      '<div class="progress-bar"><div class="progress-fill" style="width:' + ps.percent + '%"></div></div>' +
+      '<div class="progress-text">' + ps.percent + '% · ' + ps.done + '/' + ps.total + '</div>' +
+      '<div class="ov-mini"><span class="ov-ok">✅ ' + ps.counts.ok + '</span><span class="ov-mid">🔓 ' + ps.counts.mid + '</span><span class="ov-no">❌ ' + ps.counts.no + '</span><span class="ov-none">未標記 ' + ps.counts.none + '</span></div>' +
+      '<div class="ov-meta"><span>⏱️ 總溫習：' + formatTime(ps.time) + '</span></div>' +
+      '<details class="fr-topics"><summary>睇課題狀態</summary>' + (rows || '<div class="fr-empty">未有課題</div>') + '</details></div>';
+  });
+  html += '</div>';
+  main.innerHTML = html;
+}
+
+
+function cloudJustRegistered(me) { const t = Date.parse(me.createdAt || ""); return !!t && Date.now() - t < 120000; }
+
+// 註冊前檢查：網上已經有呢個名，而且密碼證明唔同 → 唔俾註冊（避免兩個唔同人同名）
+// 如果密碼證明相同，即係本人喺另一部機註冊過，照舊建立本機帳戶，之後連接返網上帳戶。
+async function cloudNameTakenByOther(name, password) {
+  if (!cloudConfigured() || !String(name || "").trim()) return "ok";
+  try {
+    const a = await cloudAuth();
+    const nk = cloudNameKey(name);
+    const rec = await cloudGet("names/" + nk);
+    if (!rec || !rec.pid) return "ok";
+    if (!rec.salt) return "taken";
+    try { await cloudPut("login/" + rec.pid + "/" + a.uid, await cloudProof(password, rec.salt)); return "mine"; }
+    catch (e) { return e.denied ? "taken" : "ok"; }
+  } catch (e) { return "ok"; } // 冇網就照本機註冊，之後再連接
+}
+
+// 呢部機未有呢個帳戶：如果網上有，而且密碼證明啱，就喺呢部機建立本機帳戶並攞返網上進度
+// 回傳 true 表示已經處理（成功或者密碼唔啱）；false 表示網上冇呢個名，交返原本流程
+async function cloudLoginFromCloud(name, password, showErr) {
+  try {
+    const a = await cloudAuth();
+    const nk = cloudNameKey(name);
+    const rec = await cloudGet("names/" + nk);
+    if (!rec || !rec.pid) return false;
+    if (!rec.salt) { showErr("網上呢個帳戶未設定密碼證明，未能喺呢部機登入。"); return true; }
+    try { await cloudPut("login/" + rec.pid + "/" + a.uid, await cloudProof(password, rec.salt)); }
+    catch (e) { if (e.denied) { showErr("密碼唔啱"); return true; } throw e; }
+    await cloudPut("owners/" + rec.pid + "/" + a.uid, true);
+    const prof = await cloudGet("profiles/" + rec.pid);
+    const salt = randomSalt();
+    const hash = await hashPassword(password, salt);
+    const db = loadAccounts();
+    const id = "u" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    const disp = prof && prof.name ? String(prof.name).slice(0, 20) : String(name).trim();
+    const u = { id, name: disp, salt, hash, createdAt: new Date().toISOString(), friends: [], snaps: [], adopted: true, onlineFriends: [] };
+    if (prof && prof.grade >= 1 && prof.grade <= 6 && Array.isArray(prof.subjects) && prof.subjects.length) {
+      u.grade = prof.grade; u.subjects = prof.subjects.filter(x => SUBJECTS.some(s => s.id === x)); u.dseYear = dseYearForForm(u.grade);
+    }
+    stopTimerBeforeSwitch();
+    db.users[id] = u;
+    saveAccounts(db);
+    if (prof && prof.progress && typeof prof.progress === "object") localStorage.setItem(userProgressKey(id), JSON.stringify(prof.progress));
+    if (prof && prof.studytime && typeof prof.studytime === "object") localStorage.setItem(userTimeKey(id), JSON.stringify(prof.studytime));
+    localStorage.setItem(SESSION_KEY, id);
+    cloudSaveMeta(id, { pid: rec.pid, nameKey: nk, hasProof: true, lastSyncAt: prof ? (Number(prof.updatedAt) || 0) : 0 });
+    await cloudPullFriendLinks(u, rec.pid);
+    cloudSetStatus("ok", "已從網上登入，攞返你嘅進度 ✓");
+    frMsg = { text: "已登入，網上嘅進度已經帶返嚟。", ok: true };
+    const me = currentAccount();
+    if (!accountHasProfile(me)) {
+      stDraft = { name: "", pw: "", pw2: "", grade: null, subjects: [] };
+      stPendingAdopt = "";
+      showStartScreen("profile");
+    } else {
+      hideStartScreen();
+      goSubjectsTab();
+    }
+    afterAccountSwitch();
+    cloudStartPolling();
+    return true;
+  } catch (e) {
+    console.warn("cloud login failed", e);
+    showErr("未能連接網上，請檢查網絡再試。");
+    return true;
+  }
+}
+
+// ---- 接入原本嘅函數（只喺有設定時改變行為）----
+function cloudInstallHooks() {
+  if (!cloudConfigured() || cloudReady) return;
+  cloudReady = true;
+
+  const _saveProgress = saveProgress;
+  saveProgress = function (p) { _saveProgress(p); cloudScheduleUpload(); };
+  const _saveStudyTime = saveStudyTime;
+  saveStudyTime = function (t) { _saveStudyTime(t); cloudScheduleUpload(); };
+  const _applyBackupText = applyBackupText;
+  applyBackupText = function (t) { _applyBackupText(t); cloudScheduleUpload(); };
+
+  const afterAuth = async (name, pw) => {
+    const me = currentAccount();
+    if (me && normName(me.name) === normName(name)) await cloudLinkAccount(me, pw);
+  };
+  const _frRegister = frRegister;
+  frRegister = async function () {
+    const n = (document.getElementById("frName") || {}).value || ""; const p = (document.getElementById("frPw") || {}).value || "";
+    if (!findAccountByName(n)) {
+      const taken = await cloudNameTakenByOther(n, p);
+      if (taken === "taken") return frSetMsg("網上已經有人用呢個名。如果係你自己，請用「登入」。如果唔係，請轉另一個名。", false);
+    }
+    await _frRegister(); await afterAuth(n, p);
+  };
+  const _frLogin = frLogin;
+  frLogin = async function () {
+    const n = (document.getElementById("frName") || {}).value || ""; const p = (document.getElementById("frPw") || {}).value || "";
+    if (!findAccountByName(n) && n.trim()) {
+      const r = await cloudLoginFromCloud(n, p, msg => frSetMsg(msg, false));
+      if (r) return;
+    }
+    await _frLogin(); await afterAuth(n, p);
+  };
+  const _stFinishRegister = stFinishRegister;
+  stFinishRegister = async function () {
+    const n = stDraft.name || ""; const p = stDraft.pw || "";
+    const taken = await cloudNameTakenByOther(n, p);
+    if (taken === "taken") { stGo("reg1"); stSetMsg("網上已經有人用「" + n.trim() + "」呢個名。如果係你自己，請用「登入」。如果唔係，請轉另一個名。", false); return; }
+    await _stFinishRegister(); await afterAuth(n, p);
+  };
+  const _stLogin = stLogin;
+  stLogin = async function () {
+    const n = (document.getElementById("stName") || {}).value || ""; const p = (document.getElementById("stPw") || {}).value || "";
+    if (!findAccountByName(n) && n.trim()) {
+      const r = await cloudLoginFromCloud(n, p, msg => { const el = document.getElementById("stMsg"); if (el) { el.textContent = msg; el.className = "fr-msg err"; } });
+      if (r) return;
+    }
+    await _stLogin(); await afterAuth(n, p);
+  };
+  const _stSaveProfile = stSaveProfile;
+  stSaveProfile = function () { _stSaveProfile(); cloudScheduleUpload(); };
+
+  const _frAddLocalFriend = frAddLocalFriend;
+  frAddLocalFriend = async function () {
+    const me = currentAccount();
+    if (!me) return;
+    const inp = document.getElementById("frAddName");
+    const name = (inp && inp.value || "").trim();
+    if (!name) return frSetMsg("請輸入朋友嘅名稱", false);
+    if (!cloudLinkedPid(me)) {
+      // 未連接網上：照舊只可以加同一部機嘅帳戶
+      return _frAddLocalFriend();
+    }
+    const handled = await cloudAddFriendByName(name);
+    if (!handled) {
+      const local = findAccountByName(name);
+      if (local) return _frAddLocalFriend();
+      frSetMsg("網上同呢部機都搵唔到叫「" + name + "」嘅帳戶。請確認朋友已經喺呢個網站註冊，而且名稱一樣。", false);
+    }
+  };
+  const _frRemoveFriend = frRemoveFriend;
+  frRemoveFriend = function (kind, id) { if (kind === "online") return cloudRemoveFriend(id); return _frRemoveFriend(kind, id); };
+
+  const _renderFriends = renderFriends;
+  renderFriends = function () {
+    const me = currentAccount();
+    if (me && frViewing && frViewing.owner === me.id && frViewing.kind === "online") { cloudRenderFriendView(); return; }
+    _renderFriends();
+    if (!cloudConfigured()) return;
+    const main = document.getElementById("main");
+    // 文字：講清楚而家會上傳
+    main.querySelectorAll(".fr-note").forEach(n => { if (n.textContent.indexOf(FR_NOTE) >= 0) n.textContent = "ℹ️ 登入後，你嘅顯示名稱、年級、科目、課題進度同溫習時間會同步到網上（密碼唔會上傳）。朋友喺另一部機可以用你嘅顯示名稱加你做好友，並見到你更新後嘅進度。"; });
+    document.querySelectorAll("footer, .footer").forEach(() => {});
+    if (!me || (frViewing && frViewing.owner === me.id) || frShowBoard) {
+      if (me && frShowBoard && !(frViewing && frViewing.owner === me.id)) cloudDecorateBoard();
+      return;
+    }
+    const who = main.querySelector(".fr-card.fr-who");
+    if (who) who.insertAdjacentHTML("afterend", cloudStatusCard(me));
+    const h3s = Array.from(main.querySelectorAll("h3"));
+    const addH = h3s.find(h => h.textContent.indexOf("加好友") >= 0);
+    if (addH) {
+      addH.textContent = cloudLinkedPid(me) ? "➕ 加好友（輸入朋友嘅顯示名稱）" : "➕ 加好友（同一部機嘅帳戶）";
+      if (cloudLinkedPid(me)) addH.insertAdjacentHTML("afterend", '<p style="margin:0 0 0.5rem;font-size:0.86rem;color:#4b5563;">朋友喺另一部 iPad 註冊都可以加。加咗之後，你會見到佢最新嘅進度同溫習時間。</p>');
+    }
+    const online = Array.isArray(me.onlineFriends) ? me.onlineFriends.filter(f => f && f.pid) : [];
+    const listH = h3s.find(h => h.textContent.indexOf("我嘅好友") >= 0);
+    if (listH && online.length) {
+      const card = listH.parentElement;
+      const m = listH.textContent.match(/（(\d+)）/);
+      if (m) listH.textContent = "我嘅好友（" + (Number(m[1]) + online.length) + "）";
+      const empty = card.querySelector(".fr-empty");
+      if (empty) empty.remove();
+      let rows = "";
+      online.forEach(f => {
+        const p = f.profile || {};
+        const s = frOverallStats(p.progress || {}, p.studytime || {}, cloudFriendSubjects(p));
+        const pid = escHtml(f.pid);
+        rows += '<div class="fr-item"><div class="fr-info" onclick="frOpenFriend(\'online\',\'' + pid + '\')"><div class="fr-name">' + escHtml(f.name || "朋友") + '<span class="fr-tag">網上好友</span></div>' +
+          '<div class="fr-sub">' + (f.profile ? "掌握 " + s.overall + "% · ⏱️ " + formatTime(s.time) : "未有網上資料") + (p.updatedAt ? " · 更新 " + cloudTimeLabel(p.updatedAt) : "") + '</div></div>' +
+          '<button type="button" class="fr-btn small" onclick="frOpenFriend(\'online\',\'' + pid + '\')">查看</button>' +
+          '<button type="button" class="fr-btn danger small" onclick="frRemoveFriend(\'online\',\'' + pid + '\')" aria-label="移除好友">✕</button></div>';
+      });
+      const items = card.querySelectorAll(".fr-item");
+      if (items.length) items[items.length - 1].insertAdjacentHTML("afterend", rows);
+      else listH.insertAdjacentHTML("afterend", rows);
+    }
+    cloudRefreshFriendsSoon();
+  };
+
+  const _renderStartScreen = renderStartScreen;
+  renderStartScreen = function () {
+    _renderStartScreen();
+    const el = document.getElementById("startScreen");
+    if (!el) return;
+    el.querySelectorAll(".st-hint, .st-foot").forEach(n => {
+      if (n.textContent.indexOf("只會儲存喺呢部機") >= 0) n.textContent = "登入後，進度同溫習時間會同步到網上，方便好友喺其他 iPad 睇到。密碼唔會上傳。";
+      if (n.textContent.indexOf("唔會上傳") >= 0) n.textContent = "進度會儲存在你部機，登入後亦會同步到網上；密碼唔會上傳";
+    });
+  };
+  const foot = document.querySelector("footer");
+  if (foot) {
+    const w = document.createTreeWalker(foot, NodeFilter.SHOW_TEXT);
+    let tn; while ((tn = w.nextNode())) { if (tn.nodeValue.indexOf("唔會上傳") >= 0) tn.nodeValue = tn.nodeValue.replace("唔會上傳", "登入後會同步到網上；密碼唔會上傳"); }
+  }
+
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") cloudFlushUpload(); });
+  window.addEventListener("pagehide", cloudFlushUpload);
+}
+
+let cloudFriendsSoonTimer = null;
+function cloudRefreshFriendsSoon() {
+  clearTimeout(cloudFriendsSoonTimer);
+  cloudFriendsSoonTimer = setTimeout(() => cloudRefreshFriends(), 300);
+}
+
+function cloudDecorateBoard() {
+  const me = currentAccount();
+  if (!me) return;
+  const online = Array.isArray(me.onlineFriends) ? me.onlineFriends.filter(f => f && f.pid) : [];
+  const main = document.getElementById("main");
+  main.querySelectorAll(".fr-note").forEach(n => {
+    if (n.textContent.indexOf("只包括呢部機儲存嘅人") >= 0) n.textContent = "ℹ️ 包括你自己、同一部機嘅好友、匯入嘅分享副本，同埋網上好友。網上好友大約每 20 秒更新一次。";
+  });
+  if (!online.length) return;
+  // 重新計排名：原本名單 + 網上好友
+  const list = sbEntries();
+  online.forEach(f => {
+    const p = f.profile || {};
+    const st = frOverallStats(p.progress || {}, p.studytime || {}, cloudFriendSubjects(p));
+    list.push({ kind: "online", id: f.pid, name: String(f.name || "朋友"), overall: st.overall, done: st.done, total: st.total, time: st.time, isMe: false });
+  });
+  const cmpName = (a, b) => { try { return a.localeCompare(b, "zh-Hant"); } catch (e) { return a < b ? -1 : a > b ? 1 : 0; } };
+  list.sort((a, b) => (b.overall - a.overall) || (b.time - a.time) || cmpName(a.name, b.name) || (a.isMe ? -1 : b.isMe ? 1 : 0));
+  const tmp = document.createElement("div");
+  tmp.innerHTML = sbPodium(list);
+  const stage = main.querySelector(".sb-stage");
+  if (stage) stage.replaceWith(tmp.firstElementChild);
+  const rowsCard = main.querySelector(".sb-head") ? main.querySelector(".sb-head").parentElement : null;
+  if (rowsCard) {
+    rowsCard.querySelectorAll(".sb-row").forEach(r => r.remove());
+    const medals = ["🥇", "🥈", "🥉"];
+    let rows = "";
+    list.forEach((e, i) => {
+      const rank = i + 1;
+      let attrs = "", clickable = false;
+      if (e.kind === "online") { clickable = true; attrs = ' onclick="cloudBoardOpen(\'' + escHtml(e.id) + '\')" role="button" tabindex="0"'; }
+      else { const c = sbClickAttrs(e); clickable = c.clickable; attrs = c.attrs; }
+      const tags = (e.isMe ? '<span class="sb-tag-me">我</span>' : "") + (e.kind === "snap" ? '<span class="fr-tag snap">分享副本</span>' : "") + (e.kind === "online" ? '<span class="fr-tag">網上好友</span>' : "");
+      rows += '<div class="sb-row' + (e.isMe ? " sb-me" : "") + (clickable ? " sb-click" : "") + '" data-rank="' + rank + '" data-kind="' + e.kind + '"' + attrs + '>' +
+        '<div class="sb-rank">' + (rank <= 3 ? '<span class="sb-medal">' + medals[rank - 1] + '</span><span class="sb-no">' + rank + '</span>' : rank) + '</div>' +
+        '<div class="sb-main"><div class="sb-name">' + escHtml(e.name) + tags + '</div>' +
+        '<div class="sb-sub"><span>✅ ' + e.done + ' / ' + e.total + '</span><span>⏱️ ' + formatTime(e.time) + '</span></div></div>' +
+        '<div class="sb-pct">' + e.overall + '%</div><div class="sb-go">' + (clickable ? "›" : "") + '</div></div>';
+    });
+    rowsCard.insertAdjacentHTML("beforeend", rows);
+  }
+  const emptyCard = Array.from(main.querySelectorAll(".fr-empty")).find(e => e.textContent.indexOf("未有好友") >= 0);
+  if (emptyCard) emptyCard.parentElement.remove();
+}
+function cloudBoardOpen(pid) {
+  const me = currentAccount(); if (!me) return;
+  frViewing = { kind: "online", id: pid, owner: me.id };
+  frFromBoard = true;
+  renderFriends();
+  window.scrollTo(0, 0);
+}
+
+async function cloudBoot() {
+  if (!cloudConfigured()) return;
+  cloudInstallHooks();
+  renderStartScreenSafe();
+  const me = currentAccount();
+  if (me) {
+    // 已經登入、冇再輸入密碼：如果呢部機之前連結過就繼續同步，否則嘗試開網上帳戶（未有密碼證明，下次登入時補）
+    await cloudLinkAccount(me, null);
+  }
+}
+function renderStartScreenSafe() { try { if (startScreenVisible()) renderStartScreen(); } catch (e) {} }
+
+cloudBoot();
 </script>
 </body>
 </html>
