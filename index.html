@@ -2549,7 +2549,7 @@ function applyBackupText(text) {
   let data;
   try { data = JSON.parse(text); } catch (e) { alert("備份格式唔啱，請確認貼上完整嘅備份文字"); return; }
   if (!data || typeof data !== "object") { alert("備份格式唔啱"); return; }
-  if (data.type === "dse-scl-friend-snapshot") { alert("呢個係好友分享文字，唔係備份。請喺「好友」分頁用「匯入朋友進度」。你嘅資料冇改動。"); return; }
+  if (data.type === "dse-scl-friend-snapshot") { alert("呢個係好友分享文字，唔係備份。你嘅資料冇改動。"); return; }
   const prog = data.progress && typeof data.progress === "object" ? data.progress : (data.app ? null : data);
   if (!prog) { alert("備份入面冇進度資料"); return; }
   if (!confirm("匯入會取代而家嘅進度，確定嗎？")) return;
@@ -2921,7 +2921,7 @@ function frAddLocalFriend() {
   const name = (inp.value || "").trim();
   if (!name) return frSetMsg("請輸入朋友嘅名稱", false);
   const f = findAccountByName(name);
-  if (!f) return frSetMsg("呢部機冇叫「" + name + "」嘅帳戶。朋友喺另一部機嘅話，請叫佢分享進度副本，再用下面「匯入朋友進度」加入。", false);
+  if (!f) return frSetMsg("呢部機冇叫「" + name + "」嘅帳戶。請確認朋友已經喺呢個網站註冊，而且名稱一樣。", false);
   if (f.id === me.id) return frSetMsg("唔可以加自己做好友", false);
   const db = loadAccounts();
   const u = db.users[me.id];
@@ -2952,80 +2952,12 @@ function frOpenFriend(kind, id) {
 }
 function frBackToList() { frViewing = null; if (frFromBoard) { frFromBoard = false; frShowBoard = true; } renderFriends(); }
 
-function frMySnapshotText() {
-  checkpointTimer();
-  const me = currentAccount();
-  const data = {
-    type: "dse-scl-friend-snapshot", version: 1,
-    name: me ? me.name : "訪客",
-    sharedAt: new Date().toISOString(),
-    progress: loadProgress(), studytime: loadStudyTime()
-  };
-  return SNAP_PREFIX + JSON.stringify(data);
-}
-function frMakeSnapshot() {
-  const box = document.getElementById("frShareText");
-  if (!box) return;
-  box.value = frMySnapshotText();
-  frSetMsg("已產生分享文字，撳「複製」再傳俾朋友。", true);
-}
-async function frCopySnapshot() {
-  const box = document.getElementById("frShareText");
-  if (!box) return;
-  if (!box.value) box.value = frMySnapshotText();
-  let ok = false;
-  try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(box.value); ok = true; } } catch (e) {}
-  if (!ok) { try { box.focus(); box.select(); box.setSelectionRange(0, box.value.length); ok = document.execCommand("copy"); } catch (e) {} }
-  frSetMsg(ok ? "已複製分享文字 ✓" : "未能自動複製，請長按文字框手動複製。", ok);
-}
-// 只接受好友分享格式；格式唔啱就唔改任何資料
-function parseFriendSnapshot(text) {
-  text = String(text || "").trim();
-  if (!text) return { error: "請先貼上朋友嘅分享文字" };
-  if (!text.startsWith(SNAP_PREFIX)) return { error: "格式唔啱：要貼上以「" + SNAP_PREFIX + "」開頭嘅好友分享文字。你嘅資料冇改動。" };
-  let d;
-  try { d = JSON.parse(text.slice(SNAP_PREFIX.length)); } catch (e) { return { error: "格式唔啱：分享文字唔完整。你嘅資料冇改動。" }; }
-  if (!d || typeof d !== "object" || d.type !== "dse-scl-friend-snapshot") return { error: "格式唔啱。你嘅資料冇改動。" };
-  if (!d.progress || typeof d.progress !== "object" || Array.isArray(d.progress)) return { error: "分享文字入面冇進度資料。你嘅資料冇改動。" };
-  const st = d.studytime && typeof d.studytime === "object" && !Array.isArray(d.studytime) ? d.studytime : {};
-  const name = String(d.name || "朋友").trim().slice(0, 30) || "朋友";
-  return { name, progress: d.progress, studytime: st, sharedAt: typeof d.sharedAt === "string" ? d.sharedAt : null };
-}
-function frImportSnapshot() {
-  const me = currentAccount();
-  if (!me) return frSetMsg("請先登入或者註冊，先可以匯入朋友進度", false);
-  const box = document.getElementById("frImportText");
-  const r = parseFriendSnapshot(box ? box.value : "");
-  if (r.error) return frSetMsg(r.error, false);
-  const db = loadAccounts();
-  const u = db.users[me.id];
-  u.snaps = Array.isArray(u.snaps) ? u.snaps : [];
-  const existing = u.snaps.find(s => normName(s.name) === normName(r.name));
-  const snap = { id: existing ? existing.id : "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: r.name, progress: r.progress, studytime: r.studytime, sharedAt: r.sharedAt, importedAt: new Date().toISOString() };
-  if (existing) u.snaps[u.snaps.indexOf(existing)] = snap; else u.snaps.push(snap);
-  try { saveAccounts(db); } catch (e) { return frSetMsg("儲存失敗，可能係儲存空間唔夠", false); }
-  frMsg = { text: (existing ? "已更新" : "已匯入") + "「" + r.name + "」嘅進度副本。你自己嘅進度冇改動。", ok: true };
-  renderFriends();
-}
-
 function frDateLabel(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (isNaN(d)) return "";
   return (d.getMonth() + 1) + "月" + d.getDate() + "日";
 }
-function frShareCard() {
-  return `<div class="fr-card">
-    <h3>📤 分享我嘅溫習</h3>
-    <p style="margin:0;font-size:0.86rem;color:#4b5563;">產生一段分享文字（冇密碼），傳俾朋友之後，佢可以喺自己部機匯入，睇到你而家嘅進度副本。之後你再溫書，佢要再收一次新嘅分享先會更新。</p>
-    <div class="fr-row" style="margin-top:0.6rem;">
-      <button type="button" class="fr-btn" onclick="frMakeSnapshot()">產生分享文字</button>
-      <button type="button" class="fr-btn secondary" onclick="frCopySnapshot()">📋 複製</button>
-    </div>
-    <textarea id="frShareText" class="fr-text" readonly placeholder="分享文字會顯示喺呢度"></textarea>
-  </div>`;
-}
-
 function renderFriends() {
   const main = document.getElementById("main");
   const me = currentAccount();
@@ -3050,7 +2982,6 @@ function renderFriends() {
       <div id="frMsg" class="fr-msg ${frMsg ? (frMsg.ok ? "ok" : "err") : ""}">${frMsg ? escHtml(frMsg.text) : ""}</div>
       <p style="margin:0.3rem 0 0;font-size:0.82rem;color:#6b7280;">唔登入都可以照用網站，進度會以訪客身份儲存。第一次註冊或登入時，如果帳戶未有進度，會帶入而家嘅訪客進度。</p>
     </div>`;
-    html += frShareCard();
     main.innerHTML = html;
     return;
   }
@@ -3089,15 +3020,8 @@ function renderFriends() {
       <button type="button" class="fr-btn danger small" onclick="frRemoveFriend('snap','${escHtml(s.id)}')" aria-label="移除好友">✕</button>
     </div>`;
   });
-  if (!any) html += `<div class="fr-empty">未有好友。可以加同一部機嘅帳戶，或者匯入朋友分享嘅進度。</div>`;
+  if (!any) html += `<div class="fr-empty">未有好友。可以喺上面輸入朋友嘅顯示名稱加入。</div>`;
   html += `</div>`;
-  html += frShareCard();
-  html += `<div class="fr-card">
-    <h3>📥 匯入朋友進度</h3>
-    <p style="margin:0;font-size:0.86rem;color:#4b5563;">貼上朋友傳俾你嘅分享文字。匯入只會加入好友列表，唔會改你自己嘅進度。</p>
-    <textarea id="frImportText" class="fr-text" placeholder="喺呢度貼上「${SNAP_PREFIX}…」分享文字"></textarea>
-    <div class="fr-row" style="margin-top:0.5rem;"><button type="button" class="fr-btn" onclick="frImportSnapshot()">匯入做好友</button></div>
-  </div>`;
   main.innerHTML = html;
 }
 
@@ -3292,7 +3216,7 @@ function renderShareBoard() {
     </div>`;
   });
   html += `</div>`;
-  if (me && list.length === 1) html += `<div class="fr-card"><div class="fr-empty">未有好友，所以而家只有你自己。喺好友頁加同一部機嘅帳戶，或者匯入朋友分享嘅進度，就可以一齊睇。</div></div>`;
+  if (me && list.length === 1) html += `<div class="fr-card"><div class="fr-empty">未有好友，所以而家只有你自己。喺好友頁加同一部機嘅帳戶，或者用朋友嘅顯示名稱加好友，就可以一齊睇。</div></div>`;
   if (me && list.length > 1) html += `<p style="margin:0 0.3rem;font-size:0.8rem;color:#6b7280;">撳好友可以睇佢嘅溫習（只可以睇，唔可以改）。</p>`;
   html += `<p style="margin:0.3rem 0.3rem 0;font-size:0.78rem;color:#6b7280;">排名：先比掌握 %，一樣就比溫習時間，再一樣就比名稱。</p>`;
   main.innerHTML = html;
@@ -3795,8 +3719,17 @@ function cloudLocalIsEmpty(localId) {
   const has = o => o && typeof o === "object" && Object.keys(o).length > 0;
   return !has(p) && !has(t);
 }
+// 狀態只顯示同步成功或者失敗；需要使用者處理嘅情況（例如要再登入、要揀用邊一份）保留原本說明
+function cloudDisplayStatus(state, text) {
+  if (state === "ok") return "網上同步成功 ✓";
+  if (state === "error") return "網上同步失敗 ✗ 資料仍然儲存喺呢部機，會自動再試。";
+  if (state === "working") return "正在同步…";
+  return text || "";
+}
 function cloudSetStatus(state, text) {
-  cloudStatus = { state, text: text || "" };
+  cloudStatus = { state, text: cloudDisplayStatus(state, text) };
+  if (state === "error") cloudScheduleRetry();
+  else if (state === "ok") cloudClearRetry();
   const el = document.getElementById("cloudStatus");
   if (el) { el.textContent = cloudStatus.text; el.className = "fr-msg " + (state === "ok" ? "ok" : state === "error" || state === "conflict" ? "err" : ""); }
 }
@@ -4082,16 +4015,14 @@ function cloudTimeLabel(ms) {
 function cloudStatusCard(me) {
   const meta = cloudMeta(me.id);
   let h = '<div class="fr-card" id="cloudCard"><h3>🌐 網上同步</h3>';
-  h += '<div id="cloudStatus" class="fr-msg ' + (cloudStatus.state === "ok" ? "ok" : cloudStatus.state === "error" || cloudStatus.state === "conflict" ? "err" : "") + '">' + escHtml(cloudStatus.text || (meta.pid ? "已連接網上同步" : "未連接網上同步")) + '</div>';
+  h += '<div id="cloudStatus" class="fr-msg ' + (cloudStatus.state === "ok" ? "ok" : cloudStatus.state === "error" || cloudStatus.state === "conflict" ? "err" : "") + '">' + escHtml(cloudStatus.text || (meta.pendingRemote ? "網上有另一部機嘅進度，呢部機亦有進度。請揀用邊一份。" : meta.pid ? "網上同步成功 ✓" : "正在同步…")) + '</div>';
   if (meta.pendingRemote) {
     const p = meta.pendingRemote;
     const rs = frOverallStats(p.progress || {}, p.studytime || {}, cloudFriendSubjects(p));
     h += '<p style="margin:0.2rem 0 0.5rem;font-size:0.86rem;color:#4b5563;">網上嗰份：掌握 ' + rs.overall + '% · ⏱️ ' + formatTime(rs.time) + (p.updatedAt ? " · 更新於 " + cloudTimeLabel(p.updatedAt) : "") + '</p>';
     h += '<div class="fr-row"><button type="button" class="fr-btn small" onclick="cloudUseRemote()">用網上嗰份</button><button type="button" class="fr-btn secondary small" onclick="cloudKeepLocal()">用呢部機呢份</button></div>';
-  } else {
-    h += '<div class="fr-row"><button type="button" class="fr-btn secondary small" onclick="cloudUploadNow(false);cloudRefreshFriends()">🔄 立即同步</button></div>';
   }
-  h += '<p style="margin:0.5rem 0 0;font-size:0.8rem;color:#6b7280;">同步內容：顯示名稱、年級、科目、課題進度同溫習時間。密碼唔會上傳。好友大約每 20 秒自動更新一次。</p>';
+  h += '<p style="margin:0.5rem 0 0;font-size:0.8rem;color:#6b7280;">同步內容：顯示名稱、年級、科目、課題進度同溫習時間。密碼唔會上傳。同步會自動進行，唔使撳任何掣；好友大約每 20 秒自動更新一次。</p>';
   return h + '</div>';
 }
 
@@ -4344,7 +4275,16 @@ function cloudInstallHooks() {
     let tn; while ((tn = w.nextNode())) { if (tn.nodeValue.indexOf("唔會上傳") >= 0) tn.nodeValue = tn.nodeValue.replace("唔會上傳", "登入後會同步到網上；密碼唔會上傳"); }
   }
 
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") cloudFlushUpload(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") { cloudFlushUpload(); return; }
+    // 返回頁面：自動上傳未同步嘅改動、重試失敗嘅同步，同埋更新好友
+    const me = currentAccount();
+    if (!me) return;
+    if (cloudStatus.state === "error") cloudRetryNow();
+    else if (cloudLinkedPid(me)) cloudUploadNow(false);
+    cloudRefreshFriends();
+  });
+  window.addEventListener("online", () => { if (currentAccount()) cloudRetryNow(); });
   window.addEventListener("pagehide", cloudFlushUpload);
 }
 
@@ -4404,6 +4344,29 @@ function cloudBoardOpen(pid) {
   frFromBoard = true;
   renderFriends();
   window.scrollTo(0, 0);
+}
+
+// 同步失敗之後自動再試（唔使撳掣）：30 秒後、網絡返嚟、或者返回頁面時
+let cloudRetryTimer = null;
+let cloudRetryBusy = false;
+function cloudClearRetry() { clearTimeout(cloudRetryTimer); cloudRetryTimer = null; }
+function cloudScheduleRetry() {
+  if (cloudRetryTimer) return;
+  cloudRetryTimer = setTimeout(() => { cloudRetryTimer = null; cloudRetryNow(); }, 30000);
+}
+async function cloudRetryNow() {
+  if (!cloudConfigured() || cloudRetryBusy) return;
+  const me = currentAccount();
+  if (!me) return;
+  if (cloudStatus.state !== "error") return;
+  cloudRetryBusy = true;
+  try {
+    const meta = cloudMeta(me.id);
+    if (!meta.pid) await cloudLinkAccount(me, null);
+    else if (!meta.pendingRemote) await cloudUploadNow(false);
+  } catch (e) {}
+  finally { cloudRetryBusy = false; }
+  if (cloudStatus.state === "error") cloudScheduleRetry();
 }
 
 async function cloudBoot() {
